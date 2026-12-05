@@ -69,6 +69,7 @@ CREATE TABLE IF NOT EXISTS tracks (
 CREATE TABLE IF NOT EXISTS transactions (
   id INTEGER PRIMARY KEY AUTOINCREMENT,
   kind TEXT NOT NULL,
+  gift_name TEXT,
   fan_id INTEGER NOT NULL,
   artist_id INTEGER NOT NULL,
   track_id INTEGER,
@@ -80,6 +81,7 @@ CREATE TABLE IF NOT EXISTS transactions (
   created_at TEXT NOT NULL DEFAULT (datetime('now'))
 );
 `);
+try { db.exec("ALTER TABLE transactions ADD COLUMN gift_name TEXT"); } catch (e) { /* already exists */ }
 db.prepare("UPDATE users SET is_admin = 1 WHERE email = ?").run(ADMIN_EMAIL);
 
 // ---------- helpers ----------
@@ -181,12 +183,12 @@ async function paystackVerify(ref) {
   });
   return resp.json();
 }
-function recordTransaction(kind, fanId, artistId, trackId, amountNgn, ref) {
+function recordTransaction(kind, fanId, artistId, trackId, amountNgn, ref, giftName) {
   const fee = Math.round(amountNgn * PLATFORM_CUT);
   const net = amountNgn - fee;
   try {
-    db.prepare("INSERT INTO transactions (kind, fan_id, artist_id, track_id, amount_ngn, fee_ngn, net_ngn, paystack_ref) VALUES (?, ?, ?, ?, ?, ?, ?, ?)")
-      .run(kind, fanId, artistId, trackId || null, amountNgn, fee, net, ref);
+    db.prepare("INSERT INTO transactions (kind, gift_name, fan_id, artist_id, track_id, amount_ngn, fee_ngn, net_ngn, paystack_ref) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)")
+      .run(kind, giftName || null, fanId, artistId, trackId || null, amountNgn, fee, net, ref);
     return true;
   } catch (e) { return false; } // duplicate ref
 }
@@ -365,6 +367,7 @@ const server = http.createServer(async (req, res) => {
       if (!u) return json(res, 401, { error: "Sign in required" });
       const b = JSON.parse((await readBody(req)).toString() || "{}");
       const kind = b.kind === "tip" ? "tip" : "buy";
+      const giftName = String(b.gift || "").trim().slice(0, 40) || null;
       let amount = 0, artistId = null, trackId = null;
       if (kind === "tip") {
         artistId = parseInt(b.artist_id, 10);
@@ -381,7 +384,7 @@ const server = http.createServer(async (req, res) => {
         artistId = t.artist_id;
       }
       if (!(PAYSTACK_SECRET && PAYSTACK_PUBLIC)) return json(res, 503, { demo: true, error: "Payments not configured yet. Demo mode." });
-      const metadata = { platform: "higher", kind, artist_id: artistId, track_id: trackId || null, fan_id: u.id };
+      const metadata = { platform: "higher", kind, artist_id: artistId, track_id: trackId || null, fan_id: u.id, gift: giftName };
       const init = await paystackInit(u.email, amount, metadata);
       if (!init || !init.status) return json(res, 502, { error: (init && init.message) || "Paystack error." });
       return json(res, 200, { authorization_url: init.data.authorization_url, reference: init.data.reference });
@@ -393,11 +396,12 @@ const server = http.createServer(async (req, res) => {
       if (!v || !v.status || v.data.status !== "success") return json(res, 200, { ok: false, status: v && v.data ? v.data.status : "unknown" });
       const md = (v.data.metadata && v.data.metadata.platform === "higher") ? v.data.metadata : {};
       const kind = md.kind === "buy" ? "buy" : "tip";
+      const giftName = md.gift || null;
       const fanId = md.fan_id || authedUser(req)?.id;
       const artistId = md.artist_id;
       const trackId = md.track_id || null;
       if (!fanId || !artistId) return json(res, 400, { error: "Bad metadata." });
-      recordTransaction(kind, fanId, artistId, trackId, Math.round(v.data.amount / 100), ref);
+      recordTransaction(kind, fanId, artistId, trackId, Math.round(v.data.amount / 100), ref, giftName);
       return json(res, 200, { ok: true, kind, track_id: trackId });
     }
     if (req.method === "POST" && p === "/webhook/paystack") {
@@ -409,10 +413,11 @@ const server = http.createServer(async (req, res) => {
       if (ev.event === "charge.success" && ev.data && ev.data.metadata && ev.data.metadata.platform === "higher") {
         const md = ev.data.metadata;
         const kind = md.kind === "buy" ? "buy" : "tip";
+        const giftName = md.gift || null;
         const fanId = md.fan_id;
         const artistId = md.artist_id;
         const trackId = md.track_id || null;
-        if (fanId && artistId) recordTransaction(kind, fanId, artistId, trackId, Math.round(ev.data.amount / 100), ev.data.reference);
+        if (fanId && artistId) recordTransaction(kind, fanId, artistId, trackId, Math.round(ev.data.amount / 100), ev.data.reference, giftName);
       }
       return json(res, 200, { ok: true });
     }
@@ -435,7 +440,8 @@ const server = http.createServer(async (req, res) => {
       const tips = db.prepare("SELECT COALESCE(SUM(amount_ngn), 0) AS gross, COALESCE(SUM(net_ngn), 0) AS net, COUNT(*) AS count FROM transactions WHERE kind = 'tip' AND artist_id = ?").get(u.id);
       const sales = db.prepare("SELECT COALESCE(SUM(amount_ngn), 0) AS gross, COALESCE(SUM(net_ngn), 0) AS net, COUNT(*) AS count FROM transactions WHERE kind = 'purchase' AND artist_id = ?").get(u.id);
       const totalPlays = db.prepare("SELECT COALESCE(SUM(plays), 0) AS p FROM tracks WHERE artist_id = ?").get(u.id);
-      return json(res, 200, { tracks: tracks.map((t) => ({ ...t, has_cover: !!t.cover_path })), tips, sales, total_plays: totalPlays.p });
+      const gifts = db.prepare("SELECT kind, gift_name, amount_ngn, fee_ngn, created_at FROM transactions WHERE artist_id = ? AND kind = 'tip' ORDER BY id DESC LIMIT 10").all(u.id);
+      return json(res, 200, { tracks: tracks.map((t) => ({ ...t, has_cover: !!t.cover_path })), tips, sales, total_plays: totalPlays.p, gifts });
     }
     // ----- admin -----
     if (req.method === "GET" && p === "/admin/summary") {
